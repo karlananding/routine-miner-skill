@@ -9,8 +9,19 @@ Finds work the user repeats across weeks and turns the stable parts into
 scripts. All processing is local; the scripts read the user's own history
 files and write only inside the current working directory.
 
-Paths below are relative to this skill's directory. Use `python3` on macOS and
-Linux, `python` (or `py -3`) on Windows. Python 3.9+ standard library only.
+Python 3.9+ standard library only. In the commands below:
+
+- `PY` is `python3` on macOS and Linux and `py -3` on Windows. On Windows try
+  `py -3` first: `python` and `python3` are often the Microsoft Store
+  placeholder (prints "Python", exit code 9009).
+- `SKILL_DIR` is the full path of this skill's folder (for a personal
+  install, `~/.claude/skills/routine-miner`, on Windows
+  `$HOME\.claude\skills\routine-miner`). Always call the scripts by full
+  path; do not `cd` into the skill folder.
+- `RM` is `routine-miner` inside the OS temp directory: `${TMPDIR:-/tmp}/routine-miner`
+  on macOS and Linux, `$env:TEMP\routine-miner` on Windows. Raw traces,
+  the digest and candidates go there, never into the skill folder or the
+  user's project.
 
 ## When to use
 
@@ -34,37 +45,45 @@ to include:
   (contents are never read)
 - any custom JSONL/CSV logs they point to
 
-State that raw traces go to `.routine-miner/` in the current directory, are
-redacted before they are written, and should be deleted afterwards. Wait for
-the user's answer.
+State that raw traces go to the temp folder `RM`, are redacted before they
+are written (secrets, e-mail addresses, search text, sign-in, banking,
+government and health sites), and should be deleted afterwards. Ask whether
+any other site should be treated as sensitive (`--sensitive-domains`). Wait
+for the user's answer.
 
 ### 2. Collect
 
 ```
-python scripts/collect_traces.py --days 14 --sources shell,browser,files --out .routine-miner/traces.jsonl
+PY "SKILL_DIR/scripts/collect_traces.py" --days 14 --sources shell,browser,files --out "RM/traces.jsonl"
 ```
 
 Options: `--file-root DIR` (repeatable) to scan other folders, `--log FILE`
-(repeatable) for custom logs, `--list-profiles` to show which browser
-profiles were found. Warnings about unreadable databases are printed to
-stderr; report them, do not retry with elevated rights.
+(repeatable) for custom logs, `--sensitive-domains a.com,b.org` for extra
+sites to reduce to their host name, `--list-profiles` to show which browser
+profiles were found. Warnings (unreadable databases, no history found,
+malformed custom logs) are printed to stderr; report them, do not retry with
+elevated rights. On Windows, PowerShell history has no timestamps, so it only
+adds frequency counts; say so if shell routines are what the user expects.
 
 ### 3. Compress
 
 ```
-python scripts/compress_sessions.py .routine-miner/traces.jsonl --out .routine-miner/digest.md --json-out .routine-miner/candidates.json
+PY "SKILL_DIR/scripts/compress_sessions.py" "RM/traces.jsonl" --out "RM/digest.md" --json-out "RM/candidates.json"
 ```
 
-Read `.routine-miner/digest.md`. Do not read `traces.jsonl` into context
+Read `RM/digest.md`. Do not read `traces.jsonl` into context
 unless a specific pattern needs checking; the digest already holds the
 ranked candidates, per-week counts, co-occurring actions and sessions.
 
 ### 4. Pick and classify routines
 
-Start from the "Ranked candidates" table, then confirm each one against the
-chronological sessions. A candidate is a routine only if it shows up on
-several days and in both weeks. Merge chains and pairs that describe the same
-task into one routine.
+Start from the "Ranked candidates" and "Weekly candidates" tables, then
+confirm each one against the chronological sessions. A candidate is a routine
+only if it shows up on several days and in both weeks, or, for a weekly
+candidate, in every week on the same weekday. Merge chains and pairs that
+describe the same task into one routine. If the digest starts with the
+single-week warning, tell the user the result cannot separate routines from
+one-off work and offer to rerun with `--days 14`.
 
 Classify every routine with `references/classification_rubric.md`. When the
 rubric gives "Half", say which step stays with the human and why.
@@ -95,7 +114,7 @@ Script rules:
 ### 6. Verify, fix, repeat
 
 ```
-python scripts/verify_output.py all routine-miner-output
+PY "SKILL_DIR/scripts/verify_output.py" all routine-miner-output
 ```
 
 This compiles every script, checks the report structure and that each Full
@@ -114,7 +133,7 @@ The chat reply and the files have different jobs:
   the traces beyond what the table needs.
 - **Files**: full evidence, blueprints and scripts.
 
-Then offer, as separate yes/no questions, to (a) delete `.routine-miner/`
+Then offer, as separate yes/no questions, to (a) delete the `RM` folder
 and (b) schedule any of the Full scripts. Do not run, schedule or install a
 generated script without an explicit yes for that script.
 

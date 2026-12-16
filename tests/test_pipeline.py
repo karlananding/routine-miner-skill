@@ -592,5 +592,304 @@ class EndToEndTest(TempHome):
         self.assertEqual(vo.check_leaks(digest, extra_names=[]).status, "pass")
 
 
+
+# ----------------------------------------------------- hardening (2nd round)
+class SensitiveSiteTest(unittest.TestCase):
+    def tearDown(self) -> None:
+        ct.EXTRA_SENSITIVE_DOMAINS[:] = []
+
+    def test_sign_in_subdomains(self):
+        for url in ("https://login.icims.com/oauth?nonce=abc123&ticket=t-999",
+                    "https://signin-us.ultipro.com/x?nonce=zz11",
+                    "https://sso.corp.example/saml", "https://auth.example.com/", "https://accounts.spotify.com/en/",
+                    "https://oauth.example.org/authorize?client_id=1"):
+            with self.subTest(url=url):
+                host = url.split("/")[2]
+                self.assertEqual(ct.redact_url(url), f"https://{host}/{ct.REDACTED}")
+        self.assertFalse(ct.is_sensitive_url("https://authors.example.com/books"))
+        self.assertFalse(ct.is_sensitive_url("https://login"))  # single label, not a sign-in subdomain
+
+    def test_government_benefits_and_health(self):
+        for url in ("https://unemployment.example.gov/claim/status", "https://claims.state.ca.us/weekly/certify",
+                    "https://www.gov.uk/universal-credit", "https://www.hometax.go.kr/x",
+                    "https://benefits.example.com/apply", "https://mychart.examplehealth.org/MyChart/Messages",
+                    "https://www.myuhc.com/claims", "https://www.irs.gov/refunds"):
+            with self.subTest(url=url):
+                self.assertTrue(ct.is_sensitive_url(url))
+                out = ct.redact_event({"ts": 1.0, "source": "browser", "app": "chrome:Default", "kind": "visit",
+                                       "target": url, "title": "Weekly certification for Alice"})
+                self.assertEqual(out["title"], ct.REDACTED)
+                self.assertTrue(out["target"].endswith("/" + ct.REDACTED))
+        self.assertFalse(ct.is_sensitive_url("https://govtech.example.com/blog"))
+
+    def test_extra_sensitive_domains_option(self):
+        url = "https://portal.myemployer.example/payroll/2026-12"
+        self.assertFalse(ct.is_sensitive_url(url))
+        with tempfile.TemporaryDirectory() as tmp:
+            ct.collect(Path(tmp), 14, [], now=NOW, use_env=False, sensitive_domains=["myemployer.example"])
+        self.assertEqual(ct.redact_url(url), f"https://portal.myemployer.example/{ct.REDACTED}")
+
+    def test_query_keys(self):
+        out = ct.redact_url("https://example.com/cb?nonce=n1n1n1&ticket=t2t2&csrf=c3c3&xsrf_token=x4x4"
+                            "&state=s5s5&session_id=d6d6&sid=e7e7&auth=f8f8&page=2&side=left")
+        for v in ("n1n1n1", "t2t2", "c3c3", "x4x4", "s5s5", "d6d6", "e7e7", "f8f8"):
+            self.assertNotIn(v, out)
+        self.assertIn("page=2", out)
+        self.assertIn("side=left", out)
+
+    def test_search_text_and_title(self):
+        ev0 = {"ts": 1.0, "source": "browser", "app": "chrome:Default", "kind": "visit",
+               "target": "https://www.google.com/search?q=divorce+lawyer+near+me&oq=divorce&ved=0ahUKEw&ei=abc"
+                         "&gs_lcrp=EgZjaHJvbWU&sca_esv=123&sclient=gws-wiz&utm_source=x&hl=en",
+               "title": "divorce lawyer near me - Google Search"}
+        out = ct.redact_event(ev0)
+        self.assertNotIn("divorce", out["target"] + out["title"])
+        self.assertEqual(out["title"], ct.SEARCH_TITLE)
+        for k in ("oq=", "ved=", "ei=", "gs_lcrp=", "sca_esv=", "sclient=", "utm_source="):
+            self.assertNotIn(k, out["target"])
+        self.assertIn("hl=en", out["target"])
+        yt = ct.redact_url("https://www.youtube.com/results?search_query=kpop+dance&fbclid=1&gclid=2")
+        self.assertNotIn("kpop", yt)
+        self.assertNotIn("fbclid", yt)
+        # a page without search text keeps its title
+        plain = ct.redact_event(dict(ev0, target="https://docs.python.org/3/?q=", title="Python docs"))
+        self.assertEqual(plain["title"], "Python docs")
+
+    def test_file_urls_become_file_events(self):
+        self.assertEqual(ct.file_url_to_path("file:///C:/Users/alice/My%20Docs/a.pdf"),  # leak-check: ignore
+                         "C:/Users/alice/My Docs/a.pdf")  # leak-check: ignore
+        self.assertEqual(ct.file_url_to_path("file:///home/bob/x.html"), "/home/bob/x.html")  # leak-check: ignore
+        self.assertEqual(ct.file_url_to_path("file://server/share/r.pdf"), "//server/share/r.pdf")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            db = home / ".config" / "google-chrome" / "Default" / "History"
+            make_chromium_db(db, [(NOW - 100, f"file:///{home.as_posix().lstrip('/')}/Documents/plan.pdf", "plan.pdf", 1),
+                                  (NOW - 50, "https://example.com/", "Example", 1)]).close()
+            events, _ = ct.collect(home, 14, ["browser"], now=NOW, use_env=False, system="Linux")
+        kinds = sorted((e["source"], e["kind"]) for e in events)
+        self.assertEqual(kinds, [("browser", "visit"), ("file", "file_opened")])
+        f = [e for e in events if e["source"] == "file"][0]
+        self.assertEqual(f["target"], "~/Documents/plan.pdf")
+        self.assertEqual(cs.signature(f), "file:.pdf@Documents")
+
+
+class CollectorEdgeCaseTest(TempHome):
+    def test_empty_home_exits_cleanly(self):
+        out = self.home / "out" / "traces.jsonl"
+        rc = ct.main(["--home", str(self.home), "--platform", "Windows", "--now", str(NOW), "--out", str(out)])
+        self.assertEqual(rc, 0)
+        events, meta = cs.load_jsonl(out)
+        self.assertEqual(events, [])
+        text = " ".join(meta["warnings"])
+        self.assertIn("no bash, zsh, fish or PowerShell history", text)
+        self.assertIn("no Chromium, Firefox or Safari profile", text)
+        self.assertIn("no Documents, Desktop or Downloads", text)
+        d = cs.build_digest(events, now=NOW, days=14)
+        self.assertIn("# Activity digest", d.text)
+
+    def test_list_profiles_none(self):
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ct.main(["--home", str(self.home), "--platform", "Linux", "--list-profiles"])
+        self.assertEqual(rc, 0)
+        self.assertIn("no browser profiles found", buf.getvalue())
+
+    def test_default_out_is_temp_dir(self):
+        self.assertEqual(ct.default_work_dir(), Path(tempfile.gettempdir()) / "routine-miner")
+
+    def test_custom_log_edge_cases(self):
+        empty = self.home / "empty.jsonl"
+        empty.write_text("", encoding="utf-8")
+        bad = self.home / "bad.jsonl"
+        bad.write_text('{"ts": 1\n[1,2]\n{"action": "no-time"}\n', encoding="utf-8")
+        nocol = self.home / "nocol.csv"
+        nocol.write_text("action,target\nexport,report\n", encoding="utf-8")
+        bom = self.home / "excel.csv"  # Excel "CSV UTF-8" adds a BOM to the first header
+        bom.write_text("\ufeffTimestamp,Action,Target\n2026-12-15T09:00:00,export,리포트\n", encoding="utf-8")
+        missing = self.home / "missing.jsonl"
+        warnings: list[str] = []
+        evs = list(ct.collect_custom([empty, bad, nocol, bom, missing], NOW - 14 * DAY, warnings))
+        self.assertEqual([(e["kind"], e["target"]) for e in evs], [("export", "리포트")])
+        text = "\n".join(warnings)
+        self.assertIn("empty.jsonl: empty file", text)
+        self.assertIn("bad.jsonl:1: not JSON", text)
+        self.assertIn("bad.jsonl: 1 row(s) without a readable timestamp", text)
+        self.assertIn("nocol.csv: no timestamp/ts/time column", text)
+        self.assertIn("missing.jsonl", text)
+
+    def test_log_implies_custom_source(self):
+        log = self.home / "deploys.jsonl"
+        log.write_text(json.dumps({"ts": NOW - 60, "source": "ci", "action": "deploy"}) + "\n", encoding="utf-8")
+        out = self.home / "t.jsonl"
+        rc = ct.main(["--home", str(self.home), "--platform", "Linux", "--now", str(NOW), "--sources", "shell",
+                      "--custom-log", str(log), "--out", str(out)])
+        self.assertEqual(rc, 0)
+        events, meta = cs.load_jsonl(out)
+        self.assertEqual(meta["counts"].get("custom"), 1)
+
+    def test_unicode_round_trip(self):
+        (self.home / ".zsh_history").write_text(
+            f": {int(NOW - 900)}:0;cp 보고서.xlsx 결과/\n: {int(NOW - 800)}:0;echo 日本語 café\n", encoding="utf-8")
+        db = self.home / ".config" / "google-chrome" / "Default" / "History"
+        make_chromium_db(db, [(NOW - 700, "https://ko.wikipedia.org/wiki/%EC%84%9C%EC%9A%B8", "서울 - 위키백과", 1)]).close()
+        out = self.home / "t.jsonl"
+        self.assertEqual(ct.main(["--home", str(self.home), "--platform", "Linux", "--now", str(NOW),
+                                  "--sources", "shell,browser", "--out", str(out)]), 0)
+        events, meta = cs.load_jsonl(out)
+        targets = " ".join(e["target"] + e["title"] for e in events)
+        for word in ("보고서", "日本語", "café", "서울"):
+            self.assertIn(word, targets)
+        digest = self.home / "d.md"
+        self.assertEqual(cs.main([str(out), "--out", str(digest)]), 0)
+        self.assertIn("보고서", digest.read_text(encoding="utf-8"))
+        self.assertEqual(vo.check_leaks(digest, extra_names=[]).status, "pass")
+
+
+class CompressorEdgeCaseTest(TempHome):
+    def test_stdin_and_malformed_lines(self):
+        import io
+        lines = ["\ufeff" + json.dumps({"_meta": {"collected_at": NOW, "days": 14}}),
+                 "not json", "[1]", json.dumps({"ts": "yesterday", "source": "shell"}),
+                 json.dumps(ev(NOW - 3600, "git status"))]
+        old = sys.stdin
+        sys.stdin = io.StringIO("\n".join(lines) + "\n")
+        try:
+            warnings: list[str] = []
+            events, meta = cs.load_jsonl(Path("-"), warnings)
+        finally:
+            sys.stdin = old
+        self.assertEqual(len(events), 1)
+        self.assertEqual(meta["days"], 14)
+        self.assertEqual(warnings[0], "3 malformed line(s) skipped")
+
+    def test_missing_input_file(self):
+        self.assertEqual(cs.main([str(self.home / "nope.jsonl")]), 1)
+
+    def test_weekly_cadence(self):
+        events = synthetic_two_weeks()
+        fridays = [d for d in range(14) if datetime.fromtimestamp(START + d * DAY).weekday() == 4]
+        self.assertEqual(len(fridays), 2)
+        for d in fridays:
+            dt = datetime.fromtimestamp(START + d * DAY)
+            t = datetime(dt.year, dt.month, dt.day, 16, 0).timestamp()
+            events += [ev(t, "https://billing.example.com/invoices", "browser", "chrome:Default", "visit"),
+                       ev(t + 60, "~/Downloads/invoices/inv.pdf", "file", "Downloads", "file_modified")]
+        d = cs.build_digest(events, now=NOW, days=14)
+        weekly = [c for c in d.candidates if c["type"] == "weekly"]
+        self.assertEqual(len(weekly), 1, weekly)
+        self.assertEqual(weekly[0]["pattern"], "web:billing.example.com > file:.pdf@invoices @ Fri ~16:00")
+        self.assertEqual(weekly[0]["per_week"], [1, 1])
+        self.assertIn("## Weekly candidates", d.text)
+        # daily routines are not weekly candidates
+        self.assertFalse(any("git pull" in c["pattern"] for c in weekly))
+
+    def test_weekly_merges_chains_and_ignores_everyday_noise(self):
+        events: list[dict] = []
+        for d in range(14):
+            dt = datetime.fromtimestamp(START + d * DAY)
+            day = datetime(dt.year, dt.month, dt.day).timestamp()
+            # everyday browsing at 21:00 on every day
+            for i, h in enumerate(("search.example.com", "video.example.com", "search.example.com")):
+                events.append(ev(day + 21 * 3600 + i * 60, f"https://{h}/", "browser", "chrome:Default", "visit"))
+            if dt.weekday() == 6:  # Sunday benefits certification, four steps
+                t0 = day + 10 * 3600
+                for i, (url, kind) in enumerate((("https://claims.example.org/", "visit"),
+                                                 ("https://pay.example.org/start", "visit"),
+                                                 ("https://pay.example.org/submit", "form_submit"),
+                                                 ("https://receipts.example.org/", "visit"))):
+                    events.append(ev(t0 + i * 60, url, "browser", "chrome:Default", kind))
+        weekly = [c for c in cs.build_digest(events, now=NOW, days=14).candidates if c["type"] == "weekly"]
+        self.assertEqual([c["pattern"] for c in weekly],
+                         ["web:claims.example.org > web:pay.example.org > submit:pay.example.org > "
+                          "web:receipts.example.org @ Sun ~10:00"])
+
+    def test_single_week_warning(self):
+        events = [e for e in synthetic_two_weeks() if e["ts"] is None or e["ts"] >= NOW - 7 * DAY]
+        d = cs.build_digest(events, now=NOW, days=7)
+        self.assertTrue(d.stats["single_week"])
+        self.assertIn("Warning: the window is 7 days, a single week", d.text)
+        self.assertIn("not checked across weeks", d.text)
+        self.assertNotIn("in more than one week", d.text)
+        two = cs.build_digest(synthetic_two_weeks(), now=NOW, days=14)
+        self.assertFalse(two.stats["single_week"])
+        self.assertNotIn("Warning: the window", two.text)
+
+    def test_undated_custom_rows_not_shown_as_shell(self):
+        events = [ev(NOW - 60, "ls"), {"ts": None, "source": "custom", "app": "crm", "kind": "export", "target": ""}]
+        d = cs.build_digest(events, now=NOW, days=14)
+        self.assertNotIn("Undated shell history", d.text)
+
+
+class VerifierEdgeCaseTest(TempHome):
+    def test_utf8_bom_python_json_and_skill(self):
+        py = self.home / "bom.py"
+        py.write_bytes(b"\xef\xbb\xbfprint('ok')\n")
+        js = self.home / "bom.json"
+        js.write_bytes(b'\xef\xbb\xbf{"a": 1}')
+        self.assertEqual(vo.check_code(py).status, "pass")
+        self.assertEqual(vo.check_code(js).status, "pass")
+        skill = self.home / "SKILL.md"
+        skill.write_bytes(b"\xef\xbb\xbf---\nname: demo\ndescription: Demo skill.\n---\n\nBody.\n")
+        self.assertEqual(vo.check_skill(skill)[0].status, "pass")
+
+    def test_utf16_leak_is_caught(self):
+        leak = r"$root = 'C:\Users\alice\Desktop'" + "\n"  # leak-check: ignore
+        le = self.home / "le.ps1"
+        le.write_bytes(b"\xff\xfe" + leak.encode("utf-16-le"))
+        be = self.home / "be.ps1"
+        be.write_bytes(b"\xfe\xff" + leak.encode("utf-16-be"))
+        nobom = self.home / "nobom.txt"
+        nobom.write_bytes(leak.encode("utf-16-le"))
+        for f in (le, be, nobom):
+            with self.subTest(f=f.name):
+                r = vo.check_leaks(f, extra_names=[])
+                self.assertEqual(r.status, "fail")
+                self.assertIn("personal path", r.detail)
+
+    def test_undecodable_file_fails(self):
+        f = self.home / "latin1.md"
+        f.write_bytes("caf\xe9 C:\\Users\\alice".encode("latin-1"))  # leak-check: ignore
+        r = vo.check_leaks(f, extra_names=[])
+        self.assertEqual(r.status, "fail")
+        self.assertIn("not valid UTF-8", r.detail)
+
+    def test_glob_and_missing_patterns(self):
+        for name in ("a.py", "b.py"):
+            (self.home / name).write_text("x = 1\n", encoding="utf-8")
+        files, missing = vo.expand_paths([self.home / "*.py", self.home / "*.zzz"])
+        self.assertEqual([f.name for f in files], ["a.py", "b.py"])
+        self.assertEqual(len(missing), 1)
+        self.assertEqual(vo.main(["code", str(self.home / "*.py")]), 0)
+        self.assertEqual(vo.main(["code", str(self.home / "*.zzz")]), 1)
+
+    def test_skill_directory_and_fenced_refs(self):
+        d = self.home / "demo"
+        (d / "scripts").mkdir(parents=True)
+        (d / "scripts" / "run.py").write_text("print(1)\n", encoding="utf-8")
+        body = "---\nname: demo\ndescription: Demo.\n---\n\n```\npython \"$SKILL_DIR/scripts/run.py\"\n```\n"
+        (d / "SKILL.md").write_text(body, encoding="utf-8")
+        self.assertEqual(vo.check_skill(d)[0].status, "pass")
+        (d / "SKILL.md").write_text(body.replace("run.py", "gone.py"), encoding="utf-8")
+        r = vo.check_skill(d)[0]
+        self.assertEqual(r.status, "fail")
+        self.assertIn("scripts/gone.py", r.detail)
+        self.assertEqual(vo.check_skill(self.home / "nothing")[0].status, "fail")
+
+    def test_git_bash_and_wsl_paths(self):
+        found = vo.scan_text("cd /c/Users/alice/x && ls /mnt/d/Users/bob", extra_names=[])  # leak-check: ignore
+        self.assertEqual(len([f for f in found if "personal path" in f]), 2)
+        self.assertEqual(vo.scan_text("cd /c/Users/<user>/x", extra_names=[]), [])
+
+    def test_all_on_missing_dir(self):
+        self.assertEqual(vo.check_dir(self.home / "nope")[0].status, "fail")
+
+    def test_repo_passes_its_own_leak_scan(self):
+        files = [ROOT / "README.md", ROOT / "SKILL.md", *sorted((ROOT / "references").glob("*.md")),
+                 *sorted((ROOT / "scripts").glob("*.py")), *sorted((ROOT / "tests").glob("*.py"))]
+        failed = [r.line() for r in (vo.check_leaks(f, extra_names=[]) for f in files) if r.status != "pass"]
+        self.assertEqual(failed, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

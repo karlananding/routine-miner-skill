@@ -30,7 +30,7 @@ frequency counts but cannot be placed in a week.
 
 Example::
 
-    python scripts/collect_traces.py --days 14 --out .routine-miner/traces.jsonl
+    python3 scripts/collect_traces.py --days 14 --out /tmp/routine-miner/traces.jsonl
 """
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Iterator
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 DAY = 86_400
 REDACTED = "[REDACTED]"
@@ -67,15 +67,39 @@ SENSITIVE_DOMAINS = (
     "account.microsoft.com", "appleid.apple.com", "okta.com", "auth0.com",
     "onelogin.com", "duosecurity.com", "1password.com", "bitwarden.com",
     "lastpass.com", "irs.gov", "ssa.gov",
+    # health insurers, patient portals, labs and pharmacies
+    "mychart.com", "mychart.org", "kp.org", "followmyhealth.com", "healow.com", "athenahealth.com",
+    "patientportal.com", "onemedical.com", "zocdoc.com", "teladoc.com", "myuhc.com", "uhc.com",
+    "aetna.com", "cigna.com", "anthem.com", "bcbs.com", "humana.com", "labcorp.com",
+    "questdiagnostics.com", "goodrx.com", "healthcare.gov", "nhs.uk",
 )
-SENSITIVE_HOST_KEYWORDS = ("bank", "banking", "creditunion", "brokerage")
+SENSITIVE_HOST_KEYWORDS = ("bank", "banking", "creditunion", "brokerage", "mychart", "patientportal",
+                           "unemployment", "benefits")
+# first DNS label of sign-in hosts: login.example.com, signin-us.example.com, sso.corp.example
+SENSITIVE_HOST_LABELS = ("login", "sso", "auth", "accounts", "oauth")
+SENSITIVE_HOST_LABEL_PREFIXES = ("signin", "login")
+# government and state portals: *.gov, *.gov.uk, *.go.kr, *.state.nj.us, *.mil
+GOV_HOST = re.compile(r"(?:^|\.)(?:gov|mil)(?:\.[a-z]{2})?$|(?:^|\.)go\.(?:kr|jp)$|(?:^|\.)state\.[a-z]{2}\.us$")
 SENSITIVE_PATH_KEYWORDS = (
     "/login", "/signin", "/sign-in", "/password", "/reset-password",
     "/2fa", "/mfa", "/oauth", "/checkout/payment", "/billing/payment",
 )
 SENSITIVE_QUERY_KEYS = re.compile(
-    r"(token|key|secret|password|passwd|pwd|auth|session|sig|signature|code|state|otp)", re.I
+    r"(token|key|secret|password|passwd|pwd|auth|session|sig|signature|code|state|otp"
+    r"|nonce|ticket|csrf|xsrf|saml|assertion|jwt|credential)|(?:^|_)sid$", re.I
 )
+# search text: what the user typed into a search box
+SEARCH_QUERY_KEYS = {"q", "query", "search_query", "search", "keywords", "p", "wd", "text"}
+# tracking and session-noise parameters: dropped entirely
+TRACKING_KEYS = {
+    "ved", "ei", "gs_lcrp", "gs_lp", "gs_ssp", "oq", "aqs", "sclient", "sca_esv", "sca_upv", "sxsrf",
+    "iflsig", "uact", "rlz", "sourceid", "ie", "bih", "biw", "dpr", "fbclid", "gclid", "dclid",
+    "gbraid", "wbraid", "msclkid", "yclid", "mc_cid", "mc_eid", "igshid", "_ga", "_gl", "trk",
+    "trackingid", "refid", "lipi", "ebp", "spm", "pvq", "adurl", "nclid", "mstk", "srsltid",
+    "gad_source", "gad_campaignid", "_hsenc", "_hsmi", "mkt_tok",
+}
+# set from --sensitive-domains; matched like SENSITIVE_DOMAINS
+EXTRA_SENSITIVE_DOMAINS: list[str] = []
 
 SECRET_PATTERNS: list[re.Pattern] = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
@@ -99,7 +123,7 @@ SECRET_PATTERNS: list[re.Pattern] = [
 # NAME=value / --password value / -p value style secrets (keeps the key name)
 KV_SECRET = re.compile(
     r"(?i)\b([A-Z0-9_]*(?:api[_-]?key|access[_-]?key|secret|token|passwd|password|pwd|credential)[A-Z0-9_]*)"
-    r"(\s*[:=]\s*)(['\"]?)[^\s'\"]{3,}\3"
+    r"(\s*[:=]\s*)(['\"]?)[^\s'\"&]{3,}\3"
 )
 FLAG_SECRET = re.compile(
     r"(?i)(--(?:password|passwd|token|api-key|apikey|secret|client-secret|auth)(?:=|\s+))(['\"]?)[^\s'\"]+\2"
@@ -152,52 +176,114 @@ def redact_text(text: str | None, home: str | None = None) -> str | None:
     return out
 
 
+def _domain_match(host: str, domains: Iterable[str]) -> bool:
+    for d in domains:
+        d = d.strip().lower().lstrip(".")
+        if d and (host == d or host.endswith("." + d)):
+            return True
+    return False
+
+
+def is_sensitive_host(host: str) -> bool:
+    host = host.lower().rstrip(".")
+    if not host:
+        return False
+    if _domain_match(host, SENSITIVE_DOMAINS) or _domain_match(host, EXTRA_SENSITIVE_DOMAINS):
+        return True
+    if any(k in host for k in SENSITIVE_HOST_KEYWORDS):
+        return True
+    first = host.split(".", 1)[0]
+    if host.count(".") >= 1 and (first in SENSITIVE_HOST_LABELS or first.startswith(SENSITIVE_HOST_LABEL_PREFIXES)):
+        return True
+    return bool(GOV_HOST.search(host))
+
+
 def is_sensitive_url(url: str) -> bool:
     try:
         p = urlsplit(url)
+        host = (p.hostname or "").lower()
     except ValueError:
         return False
-    host = (p.hostname or "").lower()
     if not host:
         return False
-    if any(host == d or host.endswith("." + d) for d in SENSITIVE_DOMAINS):
-        return True
-    if any(k in host for k in SENSITIVE_HOST_KEYWORDS):
+    if is_sensitive_host(host):
         return True
     path = (p.path or "").lower()
     return any(k in path for k in SENSITIVE_PATH_KEYWORDS)
 
 
+def _clean_url(url: str) -> tuple[str, bool, bool]:
+    """(redacted url, sensitive site, search text removed)."""
+    try:
+        p = urlsplit(url)
+        host = p.hostname or ""
+        port = p.port
+    except ValueError:
+        return redact_text(url) or "", False, False
+    if p.scheme not in ("http", "https"):
+        return redact_text(url) or "", False, False
+    if port:
+        host = f"{host}:{port}"
+    if is_sensitive_url(url):
+        return f"{p.scheme}://{host}/{REDACTED}", True, False
+    query, searched = [], False
+    for k, v in parse_qsl(p.query, keep_blank_values=True):
+        lk = k.lower()
+        if lk in TRACKING_KEYS or lk.startswith("utm_"):
+            continue
+        if lk in SEARCH_QUERY_KEYS:
+            searched = searched or bool(v.strip())
+            query.append((k, REDACTED if v else v))
+        elif SENSITIVE_QUERY_KEYS.search(k):
+            query.append((k, REDACTED))
+        else:
+            query.append((k, v))
+    clean = urlunsplit((p.scheme, host, p.path, urlencode(query, safe="[]"), ""))
+    return redact_text(clean) or "", False, searched
+
+
 def redact_url(url: str | None) -> str | None:
-    """Drop secret query values, fragments and user:pass. Sensitive sites keep only scheme + host."""
+    """Drop secret query values, search text, tracking parameters, fragments and user:pass.
+
+    Sensitive sites (banking, sign-in, government, health) keep only scheme + host.
+    """
     if not url:
         return url
+    return _clean_url(url)[0]
+
+
+def file_url_to_path(url: str) -> str:
+    """file:///C:/Users/x/a%20b.pdf -> C:/Users/x/a b.pdf (redacted later like any path)."""
     try:
         p = urlsplit(url)
     except ValueError:
-        return redact_text(url)
-    if p.scheme not in ("http", "https"):
-        return redact_text(url)
-    host = p.hostname or ""
-    if p.port:
-        host = f"{host}:{p.port}"
-    if is_sensitive_url(url):
-        return f"{p.scheme}://{host}/{REDACTED}"
-    query = [(k, REDACTED if SENSITIVE_QUERY_KEYS.search(k) else v)
-             for k, v in parse_qsl(p.query, keep_blank_values=True)]
-    clean = urlunsplit((p.scheme, host, p.path, urlencode(query, safe="[]"), ""))
-    return redact_text(clean)
+        return url
+    path = unquote(p.path or "")
+    if re.match(r"^/[A-Za-z]:", path):
+        path = path[1:]
+    if p.netloc and p.netloc.lower() != "localhost":
+        path = f"//{p.netloc}{path}"
+    return path
+
+
+SEARCH_TITLE = "[SEARCH]"
 
 
 def redact_event(ev: dict, home: str | None = None) -> dict:
-    """Return a redacted copy of an event. Sensitive URLs also blank the title."""
+    """Return a redacted copy of an event.
+
+    Sensitive URLs blank the title; search result pages replace it, since the
+    title repeats the search text.
+    """
     out = dict(ev)
     target = out.get("target")
     if out.get("source") == "browser" and target:
-        sensitive = is_sensitive_url(target)
-        out["target"] = redact_url(target)
+        clean, sensitive, searched = _clean_url(target)
+        out["target"] = clean
         if sensitive:
             out["title"] = REDACTED
+        elif searched and out.get("title"):
+            out["title"] = SEARCH_TITLE
     else:
         out["target"] = redact_text(target, home)
     if out.get("title") and out["title"] != REDACTED:
@@ -405,7 +491,13 @@ def collect_browser(home: Path, since: float, system: str | None = None, use_env
                 if conn is not None:
                     conn.close()
         for ts, url, title, kind in rows:
-            if not url or url.startswith(("chrome://", "edge://", "about:", "brave://", "data:")):
+            if not url or url.startswith(("chrome://", "edge://", "about:", "brave://", "data:", "blob:",
+                                          "chrome-extension://", "moz-extension://", "view-source:")):
+                continue
+            if url[:7].lower() == "file://":
+                # a local file opened in the browser is file activity, not a web host
+                yield {"ts": round(ts, 3), "source": "file", "app": app, "kind": "file_opened",
+                       "target": file_url_to_path(url), "title": ""}
                 continue
             yield {"ts": round(ts, 3), "source": "browser", "app": app, "kind": kind,
                    "target": url, "title": title}
@@ -565,12 +657,20 @@ def collect_custom(paths: Iterable[Path], since: float, warnings: list[str] | No
     for path in paths:
         path = Path(path)
         try:
-            raw = path.read_text(encoding="utf-8", errors="replace")
+            raw = path.read_text(encoding="utf-8-sig", errors="replace")
         except OSError as exc:
-            warnings.append(f"custom log {path.name}: {exc}")
+            warnings.append(f"custom log {path.name}: {exc.__class__.__name__}: {exc.strerror or exc}")
+            continue
+        if not raw.strip():
+            warnings.append(f"custom log {path.name}: empty file")
             continue
         if path.suffix.lower() == ".csv":
-            rows: Iterable[dict] = csv.DictReader(raw.splitlines())
+            reader = csv.DictReader(raw.splitlines())
+            fields = {(f or "").strip().lower() for f in (reader.fieldnames or [])}
+            if not fields & {"timestamp", "ts", "time"}:
+                warnings.append(f"custom log {path.name}: no timestamp/ts/time column, skipped")
+                continue
+            rows: Iterable[dict] = ({(k or "").strip().lower(): v for k, v in r.items()} for r in reader)
         else:
             rows = []
             for n, line in enumerate(raw.splitlines(), 1):
@@ -584,9 +684,13 @@ def collect_custom(paths: Iterable[Path], since: float, warnings: list[str] | No
                     continue
                 if isinstance(obj, dict):
                     rows.append(obj)
+        undated = 0
         for r in rows:
             ts = parse_ts(r.get("timestamp", r.get("ts", r.get("time"))))
-            if ts is not None and ts < since:
+            if ts is None:
+                undated += 1  # undated rows would be mistaken for shell history downstream
+                continue
+            if ts < since:
                 continue
             yield {
                 "ts": ts,
@@ -596,15 +700,42 @@ def collect_custom(paths: Iterable[Path], since: float, warnings: list[str] | No
                 "target": str(r.get("target") or ""),
                 "title": str(r.get("title") or ""),
             }
+        if undated:
+            warnings.append(f"custom log {path.name}: {undated} row(s) without a readable timestamp, skipped")
 
 
 # ------------------------------------------------------------------- main
+def default_work_dir() -> Path:
+    """Where traces go by default: <OS temp>/routine-miner, never the skill folder."""
+    return Path(tempfile.gettempdir()) / "routine-miner"
+
+
+def private_dir(path: Path) -> None:
+    """Create path; on POSIX make a new directory readable by the owner only (shared /tmp)."""
+    existed = path.is_dir()
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix" and not existed:
+        os.chmod(path, 0o700)
+
+
+def safe_console() -> None:
+    """Never crash on a console code page (cp949, cp1252) that cannot show a character."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")  # type: ignore[attr-defined]
+        except (AttributeError, ValueError):
+            pass
+
+
 ALL_SOURCES = ("shell", "browser", "files", "custom")
 
 
 def collect(home: Path, days: float, sources: Iterable[str], now: float | None = None,
             file_roots: list[Path] | None = None, logs: list[Path] | None = None,
-            system: str | None = None, use_env: bool = True) -> tuple[list[dict], dict]:
+            system: str | None = None, use_env: bool = True,
+            sensitive_domains: Iterable[str] | None = None) -> tuple[list[dict], dict]:
+    if sensitive_domains is not None:
+        EXTRA_SENSITIVE_DOMAINS[:] = [d.strip().lower() for d in sensitive_domains if d.strip()]
     now = now or time.time()
     since = now - days * DAY
     sources = set(sources)
@@ -623,11 +754,21 @@ def collect(home: Path, days: float, sources: Iterable[str], now: float | None =
         counts[name] = n
 
     if "shell" in sources:
+        if not shell_history_files(home, system, use_env):
+            warnings.append("shell: no bash, zsh, fish or PowerShell history file found")
         add("shell", collect_shell(home, since, system, use_env))
     if "browser" in sources:
+        if not discover_browser_profiles(home, system, use_env):
+            warnings.append("browser: no Chromium, Firefox or Safari profile found")
         add("browser", collect_browser(home, since, system, use_env, warnings))
     if "files" in sources:
-        add("files", collect_files(file_roots if file_roots is not None else default_file_roots(home), since))
+        roots = file_roots if file_roots is not None else default_file_roots(home)
+        missing = [r for r in roots if not Path(r).is_dir()]
+        for r in missing:
+            warnings.append(f"files: {redact_text(str(r), str(home))} is not a directory")
+        if not roots:
+            warnings.append("files: no Documents, Desktop or Downloads folder found (use --file-root)")
+        add("files", collect_files(roots, since))
     if "custom" in sources and logs:
         add("custom", collect_custom(logs, since, warnings))
     events.sort(key=lambda e: (e["ts"] is None, e["ts"] or 0))
@@ -643,11 +784,13 @@ def collect(home: Path, days: float, sources: Iterable[str], now: float | None =
 
 
 def write_jsonl(path: Path, events: list[dict], meta: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    private_dir(path.parent)
     with path.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps({"_meta": meta}, ensure_ascii=False) + "\n")
+        # ASCII-only JSON (\\uXXXX escapes): survives console code pages and PowerShell pipes,
+        # and U+2028 inside a page title cannot split a line
+        fh.write(json.dumps({"_meta": meta}) + "\n")
         for ev in events:
-            fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(ev) + "\n")
     if os.name == "posix":
         os.chmod(path, 0o600)
 
@@ -657,37 +800,57 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--days", type=float, default=14, help="look-back window in days (default 14)")
     ap.add_argument("--sources", default="shell,browser,files,custom",
                     help="comma list from: shell,browser,files,custom")
-    ap.add_argument("--out", type=Path, default=Path(".routine-miner/traces.jsonl"))
+    ap.add_argument("--out", type=Path, default=default_work_dir() / "traces.jsonl",
+                    help="output JSONL (default: routine-miner/traces.jsonl in the OS temp directory)")
     ap.add_argument("--home", type=Path, help="treat this directory as the home directory")
     ap.add_argument("--file-root", type=Path, action="append",
                     help="directory to scan for modified files (repeatable)")
-    ap.add_argument("--log", type=Path, action="append", default=[],
-                    help="custom JSONL/CSV log with a timestamp column (repeatable)")
+    ap.add_argument("--log", "--custom-log", dest="log", type=Path, action="append", default=[],
+                    help="custom JSONL/CSV log with a timestamp column (repeatable); implies the custom source")
+    ap.add_argument("--sensitive-domains", action="append", default=[],
+                    help="comma list of extra domains to treat like banking/sign-in sites: host only, "
+                         "title blanked (repeatable)")
     ap.add_argument("--now", type=float, help="override current time (epoch seconds)")
     ap.add_argument("--platform", choices=("Windows", "Darwin", "Linux"),
                     help="use another OS's file layout (for testing against a copied home directory)")
     ap.add_argument("--list-profiles", action="store_true", help="print discovered browser profiles and exit")
     args = ap.parse_args(argv)
+    safe_console()
+    if args.days <= 0:
+        ap.error("--days must be greater than 0")
 
     home = (args.home or Path.home()).expanduser()
     use_env = args.home is None
+    extra = [d for chunk in args.sensitive_domains for d in chunk.split(",") if d.strip()]
     if args.list_profiles:
-        for p in discover_browser_profiles(home, args.platform, use_env):
+        profiles = discover_browser_profiles(home, args.platform, use_env)
+        for p in profiles:
             print(f"{p['browser']:<9} {p['profile']:<20} {redact_text(str(p['db']), str(home))}")
+        if not profiles:
+            print("no browser profiles found (Chrome, Edge, Brave, Vivaldi, Chromium, Opera, Firefox, Safari)")
         return 0
     sources = [s.strip() for s in args.sources.split(",") if s.strip()]
     bad = [s for s in sources if s not in ALL_SOURCES]
     if bad:
         ap.error(f"unknown source(s): {', '.join(bad)}")
+    if args.log and "custom" not in sources:
+        sources.append("custom")
     events, meta = collect(home, args.days, sources, args.now, args.file_root, args.log,
-                           system=args.platform, use_env=use_env)
-    write_jsonl(args.out, events, meta)
+                           system=args.platform, use_env=use_env, sensitive_domains=extra)
+    try:
+        write_jsonl(args.out, events, meta)
+    except OSError as exc:
+        print(f"error: cannot write {args.out}: {exc.strerror or exc}", file=sys.stderr)
+        return 1
     dated = sum(e["ts"] is not None for e in events)
     print(f"wrote {len(events)} events ({dated} dated) to {args.out}", file=sys.stderr)
     for k, v in meta["counts"].items():
         print(f"  {k:<8} {v}", file=sys.stderr)
     for w in meta["warnings"]:
         print(f"  warning: {w}", file=sys.stderr)
+    if not events:
+        print("  no activity found in the window: nothing to analyse. Check --sources, --days, "
+              "--file-root, or point --log at a custom log.", file=sys.stderr)
     return 0
 
 

@@ -9,8 +9,8 @@ Class **None** if any of these is true:
 
 | Condition | Why |
 |---|---|
-| Seen on fewer than 3 distinct days | Not enough evidence to tell a habit from a project burst. |
-| Seen in only one week of a two-week window | Likely tied to a one-off task. |
+| Seen on fewer than 3 distinct days, and not a weekly candidate (every week, same weekday) | Not enough evidence to tell a habit from a project burst. |
+| Seen in only one week of a two-week window, or the window is a single week | Likely tied to a one-off task; a single-week window cannot tell. |
 | Estimated saving under 5 minutes per week | Script maintenance costs more than it saves. |
 | Steps change every time (different tools, different order) | There is nothing stable to encode. |
 

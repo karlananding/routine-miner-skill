@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import ast
 import getpass
+import glob
 import json
 import os
 import re
@@ -51,6 +52,38 @@ class Result:
         return f"[{self.status.upper():4}] {self.check:<6} {self.path}{tail}"
 
 
+# ------------------------------------------------------------------- text
+class Unreadable(Exception):
+    pass
+
+
+def read_text(path: Path) -> str:
+    """Decode a text file the way editors and shells write it on every OS.
+
+    UTF-8 (BOM stripped), UTF-16 LE/BE with BOM (Windows PowerShell 5.1 ``>``
+    and ``Out-File``), and BOM-less UTF-16 detected from NUL bytes. Anything
+    else raises Unreadable, which the checks report as a failure.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise Unreadable(f"cannot read: {exc.strerror or exc}") from exc
+    try:
+        if data.startswith(b"\xef\xbb\xbf"):
+            return data[3:].decode("utf-8")
+        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return data.decode("utf-16")
+        if len(data) >= 4 and b"\x00" in data[:200]:
+            even, odd = data[0:200:2].count(0), data[1:200:2].count(0)
+            if odd > even:
+                return data.decode("utf-16-le")
+            if even > odd:
+                return data.decode("utf-16-be")
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise Unreadable(f"not valid UTF-8 or UTF-16 text ({exc.reason} at byte {exc.start})") from exc
+
+
 # ------------------------------------------------------------------- code
 def _run(cmd: list[str], env: dict | None = None, timeout: int = 60) -> tuple[int, str]:
     try:
@@ -74,12 +107,18 @@ def python_error(source: str, name: str = "<generated>") -> str | None:
 
 def _usable_bash() -> str | None:
     bash = shutil.which("bash")
-    if not bash:
-        return None
     # On Windows, System32\bash.exe is the WSL launcher and cannot read Windows paths directly.
-    if os.name == "nt" and "system32" in bash.lower():
-        return None
-    return bash
+    if bash and not (os.name == "nt" and "system32" in bash.lower()):
+        return bash
+    if os.name == "nt":  # Git for Windows is often installed but not on PATH
+        for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432"),
+                     os.environ.get("ProgramFiles(x86)"),
+                     os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs")):
+            if base:
+                cand = Path(base) / "Git" / "bin" / "bash.exe"
+                if cand.is_file():
+                    return str(cand)
+    return None
 
 
 PS_PARSE = (
@@ -92,15 +131,21 @@ PS_PARSE = (
 def check_code(path: Path) -> Result:
     ext = path.suffix.lower()
     p = str(path)
-    if ext in (".py", ".pyw"):
-        err = python_error(path.read_text(encoding="utf-8", errors="replace"), path.name)
-        return Result("code", p, "fail" if err else "pass", err or "python compile ok")
-    if ext == ".json":
+    if not path.is_file():
+        return Result("code", p, "fail", "file not found")
+    if ext in (".py", ".pyw", ".json"):
         try:
-            json.loads(path.read_text(encoding="utf-8"))
-            return Result("code", p, "pass", "json ok")
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            text = read_text(path)
+        except Unreadable as exc:
             return Result("code", p, "fail", str(exc))
+        if ext == ".json":
+            try:
+                json.loads(text)
+                return Result("code", p, "pass", "json ok")
+            except json.JSONDecodeError as exc:
+                return Result("code", p, "fail", str(exc))
+        err = python_error(text, path.name)
+        return Result("code", p, "fail" if err else "pass", err or "python compile ok")
     if ext in (".sh", ".bash", ".zsh"):
         bash = _usable_bash()
         if not bash:
@@ -135,6 +180,7 @@ ALLOWED_USERS = {"<user>", "user", "username", "name", "<name>", "x", "public", 
                  "runner", "example", "$user", "${user}", "%username%"}
 PATH_PATTERNS = [
     re.compile(rf"(?i)\b[A-Z]:[\\/]+Users[\\/]+({NAME})"),
+    re.compile(rf"(?i)(?<![\w.])(?:/mnt)?/[a-z]/Users/({NAME})"),  # Git Bash / WSL: /c/Users/x
     re.compile(rf"(?<![\w.])/Users/({NAME})"),
     re.compile(rf"(?<![\w.])/home/({NAME})"),
 ]
@@ -195,9 +241,10 @@ TEXT_EXT = {".py", ".pyw", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".js", ".mjs
 
 def check_leaks(path: Path, extra_names: list[str] | None = None) -> Result:
     try:
-        text = path.read_text(encoding="utf-8")
-    except (UnicodeDecodeError, OSError) as exc:
-        return Result("leaks", str(path), "skip", f"not readable as UTF-8 text: {exc.__class__.__name__}")
+        text = read_text(path)
+    except Unreadable as exc:
+        # an unreadable file cannot be shown to be clean
+        return Result("leaks", str(path), "fail", str(exc))
     found = scan_text(text, extra_names)
     if found:
         shown = "; ".join(found[:5]) + (f"; +{len(found) - 5} more" if len(found) > 5 else "")
@@ -208,6 +255,8 @@ def check_leaks(path: Path, extra_names: list[str] | None = None) -> Result:
 # ------------------------------------------------------------------ skill
 NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 REF_RE = re.compile(r"`((?:scripts|references|assets)/[A-Za-z0-9_./-]+)`")
+# bare paths anywhere in the body, fenced code blocks included: python "$SKILL_DIR/scripts/x.py"
+BARE_REF_RE = re.compile(r"(?<![\w.-])((?:scripts|references|assets)/[A-Za-z0-9_][A-Za-z0-9_./-]*\.[A-Za-z0-9]+)")
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str] | None, str]:
@@ -233,10 +282,15 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str] | None, str]:
 
 
 def check_skill(path: Path) -> list[Result]:
+    if path.is_dir():
+        path = path / "SKILL.md"
     p = str(path)
     if not path.is_file():
         return [Result("skill", p, "fail", "file not found")]
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = read_text(path)
+    except Unreadable as exc:
+        return [Result("skill", p, "fail", str(exc))]
     fm, body = parse_frontmatter(text)
     if fm is None:
         return [Result("skill", p, "fail", "missing YAML frontmatter delimited by ---")]
@@ -257,7 +311,8 @@ def check_skill(path: Path) -> list[Result]:
         problems.append("name/description must not contain < or >")
     if not body.strip():
         problems.append("body is empty")
-    for ref in sorted(set(REF_RE.findall(body))):
+    refs = set(REF_RE.findall(body)) | {r.rstrip(".") for r in BARE_REF_RE.findall(body)}
+    for ref in sorted(refs):
         if not (path.parent / ref).exists():
             problems.append(f"referenced file missing: {ref}")
     results = [Result("skill", p, "fail" if problems else "pass", "; ".join(problems) or f"name={name}")]
@@ -280,7 +335,10 @@ def check_report(path: Path) -> Result:
     p = str(path)
     if not path.is_file():
         return Result("report", p, "fail", "file not found")
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = read_text(path)
+    except Unreadable as exc:
+        return Result("report", p, "fail", str(exc))
     problems = [f"missing heading '{h}'" for h in REPORT_HEADINGS if not re.search(rf"(?m)^{re.escape(h)}\s*$", text)]
     lines = text.splitlines()
     header_i = next((i for i, ln in enumerate(lines) if ln.startswith("|") and _cells(ln) == TABLE_HEADER), None)
@@ -317,6 +375,8 @@ CODE_EXT = {".py", ".pyw", ".json", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".j
 
 
 def check_dir(root: Path, extra_names: list[str] | None = None) -> list[Result]:
+    if not root.is_dir():
+        return [Result("all", str(root), "fail", "not a directory")]
     results: list[Result] = []
     report = root / "report.md"
     if report.is_file():
@@ -331,6 +391,29 @@ def check_dir(root: Path, extra_names: list[str] | None = None) -> list[Result]:
         if f.suffix.lower() in TEXT_EXT:
             results.append(check_leaks(f, extra_names))
     return results
+
+
+def expand_paths(items: list[Path]) -> tuple[list[Path], list[str]]:
+    """Expand * ? [] and ** ourselves: Windows shells pass them through unexpanded.
+
+    A directory expands to the files in it. Returns (files, patterns that matched nothing).
+    """
+    files: list[Path] = []
+    missing: list[str] = []
+    for item in items:
+        s = str(item)
+        if any(ch in s for ch in "*?[") and not item.exists():
+            hits = sorted(Path(h) for h in glob.glob(s, recursive=True) if Path(h).is_file())
+            if hits:
+                files += hits
+            else:
+                missing.append(s)
+        elif item.is_dir():
+            files += sorted(f for f in item.rglob("*") if f.is_file() and "__pycache__" not in f.parts
+                            and ".git" not in f.parts)
+        else:
+            files.append(item)
+    return files, missing
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -348,11 +431,17 @@ def main(argv: list[str] | None = None) -> int:
     for sp in sub.choices.values():
         sp.add_argument("--strict", action="store_true", help="treat skipped checks as failures")
     args = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except (AttributeError, ValueError):
+            pass
 
-    if args.cmd == "code":
-        results = [check_code(f) for f in args.files]
-    elif args.cmd == "leaks":
-        results = [check_leaks(f) for f in args.files]
+    if args.cmd in ("code", "leaks"):
+        files, missing = expand_paths(args.files)
+        check = check_code if args.cmd == "code" else check_leaks
+        results = [check(f) for f in files]
+        results += [Result(args.cmd, m, "fail", "no file matches") for m in missing]
     elif args.cmd == "skill":
         results = check_skill(args.file)
     elif args.cmd == "report":
@@ -360,7 +449,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         results = check_dir(args.dir)
 
-    sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
     for r in results:
         print(r.line())
     failed = [r for r in results if r.status == "fail" or (args.strict and r.status == "skip")]
