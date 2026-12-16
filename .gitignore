@@ -1,0 +1,29 @@
+# Collected traces and generated output: personal data, never commit
+.routine-miner/
+routine-miner-output/
+*.jsonl
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Test and temp artifacts
+.coverage
+htmlcov/
+tmp/
+*.tmp
+*.log
+
+# Secrets and local config
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
